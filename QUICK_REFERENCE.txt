@@ -1,0 +1,144 @@
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                     WEEK 1 DAY 1 - 快速参考卡                                 ║
+║                    (可打印，粘贴在显示器旁)                                    ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+┌─ 工具命令 ──────────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  验证脚本:          bash verify_day1.sh [1-8]                               │
+│  代码导航:          python3 navigate_code.py memtable/storage/flows          │
+│  打开所有文件:      python3 navigate_code.py vscode-open                    │
+│  运行所有测试:      cargo test -p mini-lsm-starter --lib tests::week1_day1  │
+│                                                                               │
+│  学习指南:          LEARNING_GUIDE.md                                       │
+│  阅读指南:          specs/001-memtable/READING_GUIDE.md                     │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+┌─ 核心概念 ──────────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  MemTable              无锁并发内存表 (SkipMap + AtomicUsize)                │
+│  LsmStorageInner       存储引擎核心 (坐标读写、冻结、状态)                   │
+│  LsmStorageState       不可变状态快照 (活跃表 + 冻结表列表)                  │
+│  Tombstone             空值 (b"") 代表删除                                   │
+│  COW                   Copy-on-Write (Arc<RwLock<Arc<State>>>)               │
+│  双检锁               防止并发冻结重复                                        │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+┌─ 代码位置速查表 ────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  MemTable 结构          mem_table.rs:39                                     │
+│  ├─ create()            mem_table.rs:56    [初始化]                         │
+│  ├─ get()               mem_table.rs:90    [查询]                           │
+│  ├─ put()               mem_table.rs:99    [写入]                           │
+│  └─ approximate_size()  mem_table.rs:110   [近似大小]                       │
+│                                                                               │
+│  LsmStorageState 结构   lsm_storage.rs:42                                   │
+│  └─ memtable            [活跃表]                                             │
+│  └─ imm_memtables       [冻结表列表，从新到旧]                              │
+│                                                                               │
+│  LsmStorageInner        lsm_storage.rs:136                                  │
+│  ├─ get()               lsm_storage.rs:265  [读：活跃 → 冻结]               │
+│  ├─ put()               lsm_storage.rs:303  [写 → 检查冻结]                 │
+│  ├─ delete()            lsm_storage.rs:330  [删 = put(b"")]                 │
+│  ├─ force_freeze        lsm_storage.rs:350  [强制冻结]                      │
+│  └─ try_freeze          lsm_storage.rs:380  [双检锁冻结]                    │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+┌─ 关键代码流 ────────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  🔴 写路径: MiniLsm::put()                                                    │
+│     └─> LsmStorageInner::put()  [305]                                       │
+│         ├─> state.read().clone()  [读快照，不拷贝数据]                      │
+│         ├─> memtable.put()  [无锁写入]                                      │
+│         └─> try_freeze_memtable()  [检查冻结]                               │
+│                                                                               │
+│  🟢 读路径: MiniLsm::get()                                                    │
+│     └─> LsmStorageInner::get()  [265]                                       │
+│         ├─> state.read().clone()  [读快照]                                  │
+│         ├─> memtable.get()  [查活跃表]                                      │
+│         ├─> if v.is_empty() → Ok(None)  [Tombstone]                         │
+│         └─> for imm in imm_memtables  [查冻结表，新→旧]                     │
+│                                                                               │
+│  🔵 删路径: MiniLsm::delete()                                                 │
+│     └─> LsmStorageInner::delete()  [330]                                    │
+│         └─> self.put(key, b"")  [写 Tombstone]                              │
+│                                                                               │
+│  ❄️  冻结路径: try_freeze_memtable()  [380]                                  │
+│     ├─> [1st] if approximate_size >= LIMIT  [无锁检查]                      │
+│     ├─> state_lock.lock()  [排他锁]                                         │
+│     ├─> [2nd] if approximate_size >= LIMIT  [防重复]                        │
+│     └─> force_freeze_memtable()  [执行冻结]                                 │
+│         ├─> new_state = copy state                                          │
+│         ├─> new_state.memtable = new MemTable                               │
+│         ├─> new_state.imm_memtables.push_front(old)                         │
+│         └─> *state = Arc::new(new_state)  [原子替换]                        │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+┌─ 验证检查清单 ──────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  MemTable:                                                                   │
+│    ☐ 使用 SkipMap（无锁）和 AtomicUsize（原子）                             │
+│    ☐ create() 初始化 Arc<SkipMap> + Arc<AtomicUsize>                        │
+│    ☐ put() 先 fetch_add 后 insert                                           │
+│    ☐ get() 使用 Bytes::clone()（零拷贝）                                    │
+│                                                                               │
+│  LsmStorageInner:                                                            │
+│    ☐ put() 先写后 try_freeze                                                │
+│    ☐ get() 查活跃表，Tombstone 返回 None                                    │
+│    ☐ get() 查冻结表从新到旧                                                 │
+│    ☐ delete() 转化为 put(b"")                                               │
+│                                                                               │
+│  冻结机制:                                                                    │
+│    ☐ 双检锁（第一次无锁、第二次有锁）                                       │
+│    ☐ force_freeze_memtable 原子替换状态                                     │
+│    ☐ 新冻结表在 imm_memtables[0]                                            │
+│                                                                               │
+│  测试通过:                                                                    │
+│    ☐ test_task1_memtable_get [MemTable API]                                 │
+│    ☐ test_task1_memtable_overwrite [覆写]                                   │
+│    ☐ test_task2_storage_integration [读写集成]                              │
+│    ☐ test_task3_freeze_on_capacity [自动冻结]                               │
+│    ☐ test_task4_storage_integration [多表读]                                │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+┌─ 推荐学习时间表 ────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  (1) bash verify_day1.sh 1          [5 min]  理论                           │
+│  (2) python3 navigate_code.py flows [5 min]  代码流                         │
+│  (3) bash verify_day1.sh 3          [5 min]  MemTable API                   │
+│  (4) 打开 READING_GUIDE.md          [30 min] 详细阅读                       │
+│  (5) bash verify_day1.sh 4-6        [10 min] 集成验证                       │
+│  (6) bash verify_day1.sh 8          [15 min] 代码审查                       │
+│                                                                               │
+│  总计: ~70 分钟                                                               │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+┌─ 常见疑惑 ──────────────────────────────────────────────────────────────────┐
+│                                                                               │
+│  Q: 为什么 SkipMap？                                                         │
+│  A: 无锁并发性能最好（不需要互斥锁）                                        │
+│                                                                               │
+│  Q: 为什么双 Arc？                                                           │
+│  A: 外层保护指针，内层共享数据（COW + MVCC）                                │
+│                                                                               │
+│  Q: 为什么 Tombstone？                                                       │
+│  A: 统一删除与写入（LSM 特性），简化 WAL 恢复                               │
+│                                                                               │
+│  Q: 双检锁有必要吗？                                                         │
+│  A: 是的！防止多个线程重复创建新 memtable                                   │
+│                                                                               │
+│  Q: 冻结表怎么排序？                                                         │
+│  A: 从新到旧（最新冻结在 [0]），读取时版本隔离                              │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  💡 提示: 打开 VS Code，按 Ctrl+G (Cmd+G) 跳转到指定行                       ║
+║  例: 输入 mem_table.rs:99 直接跳到 MemTable::put                            ║
+╚══════════════════════════════════════════════════════════════════════════════╝

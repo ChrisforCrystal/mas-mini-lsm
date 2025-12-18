@@ -1,0 +1,39 @@
+# Rust 项目通用忽略文件
+
+# 编译输出
+/target/
+**/target/
+
+# Cargo.lock（对于库项目，通常不提交；对于应用项目可以提交）
+# Cargo.lock
+
+# IDE 和编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 调试文件
+*.pdb
+
+# 环境文件
+.env
+.env.local
+.env.*.local
+
+# 日志文件
+*.log
+
+# 测试覆盖率
+/coverage/
+*.profraw
+*.profdata
+
+# 文档生成
+/doc/
+
+# 临时文件
+*.tmp
+*.temp
